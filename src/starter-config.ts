@@ -1,6 +1,13 @@
 // The Starter config transaction (ADR 0001, #94): one synchronous call owns reading the file,
 // deciding create-or-reconcile, the pre-rename guard, the atomic write and the adoption re-read.
 // The Extension maps the result to a notification and adopts the returned config.
+//
+// The Starter writes only `schemaVersion`, `defaults` and `queues`. The `cacheRelease` block —
+// release the endpoint's parked-conversation cache when a tagged session ends — is opt-in and
+// never written here; users add it to ~/.pi/agent/llm-queue.json by hand, e.g.:
+//   "cacheRelease": { "enabled": true, "roles": ["child"], "endpoint": "/v1/conversation/release",
+//                     "headerName": "X-Strata-Conversation-Key", "timeoutMs": 2000 }
+// Reconcile spreads the parsed file, so a hand-added block survives reconciliation untouched.
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { SCHEMA_VERSION, validateConfig } from "./config.js";
 import { keyAddressesEndpoint, membersOf } from "./addressing.js";

@@ -3,6 +3,18 @@
 Pi extension + local daemon that serialises LLM access to protect KV-cache
 warmth on constrained local model servers.
 
+## Fork Notes / Changes Ahead of Upstream
+
+This fork (`nussdk/pi-llm-queue`) tracks upstream [`mnusurov/pi-llm-queue`](https://github.com/mnusurov/pi-llm-queue) `main` (`3990753`, including #121, #124, #125, #126) and carries the following verified fixes ahead of upstream:
+
+- **Auto-compaction ephemeral `sessionId` deadlock fix** (upstream PR [#132](https://github.com/mnusurov/pi-llm-queue/pull/132)): `SessionRegistry.has()`, `SessionRegistry.resolveSessionKey()`, and `forget()` `newest` cleanup so unknown ephemeral IDs (such as Pi compaction's synthetic `uuidv7()` before `agent_settled`) reuse the active session lease via `beat` instead of deadlocking behind it.
+- **Dynamic extension provider discovery & group queuing**: merges non-native extension-registered providers from `ctx.modelRegistry.getRegisteredProviderIds()` (e.g. `@danielmeneses/pi-llama-swap`) with `models.json`, wraps empty-`models` providers, re-attaches `queuedStream` after provider refreshes, and keeps dynamic providers intact on hot-reload disable via passthrough. Built-in cloud providers and native extension providers remain untouched.
+- **Stale `ExtensionContext` resilience in `watchConfig`**: tracks `activeCtx` across lifecycle events (clearing on matching `session_shutdown`) and guards `ui.notify`, `ui.setStatus`, and `modelRegistry` access so config hot-reload never crashes Pi with an `uncaughtException` after session replacement or `/reload`.
+- **Per-API provider registration**: registers a provider once per unique model API so multi-API providers are queued (related upstream PR [#131](https://github.com/mnusurov/pi-llm-queue/pull/131), issue [#130](https://github.com/mnusurov/pi-llm-queue/issues/130)).
+- **Opt-in `cacheRelease` & `pi-better-subagents` child role markers**: adds optional top-level `cacheRelease` config block (see [Cache release](#cache-release-cacherelease)) and treats `PI_SUBAGENT_STEER_FILE` / `PI_SUBAGENT_PREFLIGHT` as `child` tier.
+
+> Note: separate open PR [#128](https://github.com/mnusurov/pi-llm-queue/pull/128) (auto-configuring subagent `providerExtensions`) lives on its own branch `auto-configure-subagent-extensions` and is not merged into `main`.
+
 ## Why
 
 Local model servers (llama.cpp on a single GPU) thrash their KV cache when
@@ -120,6 +132,39 @@ to upgrade pi-llm-queue instead of failing silently.
 
 Field-by-field semantics, defaults, `enabled: false` precedence and the event log:
 [docs/daemon-protocol.md](docs/daemon-protocol.md#queues-and-config).
+
+### Cache release (`cacheRelease`)
+
+Optional top-level block for inference servers that park a per-client conversation cache
+(strata and other OpenAI-compatible servers). When a session whose role is in `roles` ends,
+the extension releases the server's parked cache so a finished subagent cannot evict the
+parents' cached prefixes. Off by default; the Starter never writes it.
+
+```json
+{
+  "cacheRelease": {
+    "enabled": true,
+    "roles": ["child"],
+    "endpoint": "/v1/conversation/release",
+    "headerName": "X-Strata-Conversation-Key",
+    "timeoutMs": 2000
+  }
+}
+```
+
+- `enabled` (default `false`): tag requests and release at session end.
+- `roles` (default `["child"]`): which queue tiers get tagged. Roles are the extension's own
+  (`PI_QUEUE_ROLE` / pi-subagents hints / `/queue promote|demote` — see
+  [Role contract](#role-contract-env-vars)); parents are never tagged, their cache stays warm.
+- `endpoint` (default `/v1/conversation/release`): appended to each queue base URL the session's
+  tagged requests actually used; the release is `POST {"key": sessionId}`.
+- `headerName` (default `X-Strata-Conversation-Key`): the header carrying `sessionId` on every
+  tagged request.
+- `timeoutMs` (default `2000`): per-release timeout.
+
+The release is fire-and-forget at `session_shutdown` (the session's whole lifecycle end — not
+the per-turn lease release, so multi-turn caching is untouched), idempotent on the server, and
+never blocks or fails session shutdown. Failures are debug-level only.
 
 ## Role contract (env vars)
 

@@ -46,8 +46,25 @@ export function resolveRole(env: Record<string, string | undefined>): Role {
 	const explicit = env.PI_QUEUE_ROLE;
 	if (explicit === "child" || explicit === "parent") return explicit;
 	if (env.PI_SUBAGENT_CHILD === "1" || env.PI_SUBAGENT_PARENT_SESSION) return "child";
+	// pi-better-subagents always sets these on spawned children (spawnDetached env layer).
+	if (env.PI_SUBAGENT_STEER_FILE || env.PI_SUBAGENT_PREFLIGHT) return "child";
 	return "parent";
 }
+
+/**
+ * The `cacheRelease` policy defaults. The block is opt-in: a session whose role is in `roles`
+ * tags every request with `headerName: sessionKey` (the inference server's parked-conversation
+ * cache key), and when the session's whole lifecycle ends the extension POSTs `{ key: sessionKey }`
+ * to the queue endpoint so a finished subagent cannot evict the parents' cached prefixes.
+ * The endpoint contract is strata's: idempotent, unknown key = no-op.
+ */
+export const CACHE_RELEASE_DEFAULTS = {
+	enabled: false,
+	roles: ["child"] as string[],
+	endpoint: "/v1/conversation/release",
+	headerName: "X-Strata-Conversation-Key",
+	timeoutMs: 2000,
+};
 
 /**
  * The pi Extension entry: registers the queued providers and the `/queue` command, and turns pi
@@ -63,6 +80,10 @@ export default function (pi: ExtensionAPI) {
 	let config = loaded.config;
 	const configErrors = loaded.errors;
 	let queues = (config.queues ?? {}) as Record<string, QueueEntry>;
+	// Merged catalog: static models.json entries plus dynamic extension-registered providers
+	// discovered from ctx.modelRegistry (e.g. pi-llama-swap's "llama-swap"). Built-in native cloud
+	// providers are excluded because getRegisteredProviderIds() only returns extension registrations.
+	let providerCatalog: Record<string, any> = { ...modelsJson };
 
 	// The refresh period a queue's Holder needs: its own leaseTtlMs and idleYieldMs, resolved
 	// through the same resolver the daemon uses, so client and daemon agree by construction (#98).
@@ -74,7 +95,7 @@ export default function (pi: ExtensionAPI) {
 	// (#105), so this copy of the config never decides a Lease's life.
 	const periodOf = (leaseTtlMs: number, idleYieldMs: number): number => periodForTerms(termsFor(leaseTtlMs, idleYieldMs));
 	const queueBeatMs = (queueKey: string): number => {
-		const entry = addressEndpoint(queueKey, queues, modelsJson).entry as QueueEntry | undefined;
+		const entry = addressEndpoint(queueKey, queues, providerCatalog).entry as QueueEntry | undefined;
 		const policy = resolveQueuePolicy(entry ?? {}, config.defaults ?? {});
 		return periodOf(policy.leaseTtlMs, policy.idleYieldMs);
 	};
@@ -104,8 +125,42 @@ export default function (pi: ExtensionAPI) {
 	const roleOverride = new Map<string, Role>();
 	const currentRole = (sessionKey: string): Role => roleOverride.get(sessionKey) ?? envRole;
 
+	// Base URLs each session's tagged requests actually addressed: on session_shutdown the
+	// endpoint's parked conversation is released there, fire-and-forget.
+	const taggedBaseUrls = new Map<string, Set<string>>();
+	// Read live per use, so a cacheRelease edit applies with the rest of the config on hot-reload.
+	const cacheReleasePolicy = () => ({ ...CACHE_RELEASE_DEFAULTS, ...(config.cacheRelease ?? {}) });
+
+	/**
+	 * Release the parked-conversation cache at each base URL a session's tagged requests used.
+	 * Fire-and-forget: the endpoint is idempotent and every failure is swallowed and logged at
+	 * debug level only — session shutdown must never block or fail on the release.
+	 */
+	const releaseCachedConversations = (sessionKey: string, baseUrls: ReadonlySet<string>): void => {
+		const policy = cacheReleasePolicy();
+		for (const baseUrl of baseUrls) {
+			const debug = (reason: unknown) =>
+				console.debug(`pi-llm-queue: cache release at ${baseUrl} skipped: ${reason instanceof Error ? reason.message : String(reason)}`);
+			try {
+				void fetch(new URL(policy.endpoint, baseUrl).toString(), {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ key: sessionKey }),
+					signal: AbortSignal.timeout(policy.timeoutMs),
+				}).then(
+					(response) => {
+						if (!response.ok) debug(`replied ${response.status}`);
+					},
+					debug,
+				);
+			} catch (error) {
+				debug(error);
+			}
+		}
+	};
+
 	const queueKeyFor = (model: ExtensionContext["model"]): string | null =>
-		model && providers.includes(model.provider) ? addressModel(model, queues, modelsJson).queueKey : null;
+		model && providers.includes(model.provider) ? addressModel(model, queues, providerCatalog).queueKey : null;
 
 	// The per-session lease port: the LeaseClient still keys every operation by session, so the
 	// session key, tier, and group are bound here and the lifecycle never resolves any of them.
@@ -134,9 +189,38 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const noUi = { status() {}, notify() {} };
-	const uiPort = (ui: ExtensionContext["ui"]) => ({
-		status: (text: string | undefined) => ui.setStatus("llm-queue", text),
-		notify: (message: string, level: "info" | "warning" | "error") => ui.notify(message, level),
+	const safeNotify = (
+		target: ExtensionContext | null,
+		message: string,
+		level: "info" | "warning" | "error",
+	): boolean => {
+		if (!target) return false;
+		try {
+			target.ui.notify(message, level);
+			return true;
+		} catch {
+			// Stale ExtensionContext after session replacement or reload: ignore instead of crashing Pi.
+			return false;
+		}
+	};
+	const safeModelRegistry = (target: ExtensionContext | null): ExtensionContext["modelRegistry"] | null => {
+		if (!target) return null;
+		try {
+			return target.modelRegistry ?? null;
+		} catch {
+			// Stale ExtensionContext after session replacement or reload.
+			return null;
+		}
+	};
+	const uiPort = (target: ExtensionContext) => ({
+		status: (text: string | undefined) => {
+			try {
+				target.ui.setStatus("llm-queue", text);
+			} catch {
+				// Stale ExtensionContext after session replacement or reload.
+			}
+		},
+		notify: (message: string, level: "info" | "warning" | "error") => safeNotify(target, message, level),
 	});
 	const registry = new SessionRegistry(
 		(sessionKey) =>
@@ -153,26 +237,50 @@ export default function (pi: ExtensionAPI) {
 	let providers: string[] = [];
 	// Only what we registered: unregistering a native-owned provider would drop the built-in.
 	let registeredProviders = new Set<string>();
+	// Providers discovered dynamically from modelRegistry (absent from models.json). Unregistering
+	// them on config reload would wipe their owning extension's models/baseUrl, so queuedStream
+	// passes them straight through when they leave `providers`.
+	let dynamicProviders = new Set<string>();
 	let registered = false;
+	// Latest live ExtensionContext so async watchConfig callbacks never touch a stale captured ctx.
+	let activeCtx: ExtensionContext | null = null;
 
 	const queuedStream = (
 		model: Model<Api>,
 		context: TranscriptContext,
 		options?: SimpleStreamOptions,
 	): AssistantMessageEventStream => {
+		if (!providers.includes(model.provider)) {
+			const impl = model.api === "openai-completions" ? openAICompletionsApi() : getApiProvider(model.api);
+			if (!impl) throw new Error(`pi-llm-queue: no stream implementation for api "${model.api}"`);
+			return impl.streamSimple(model, context, options);
+		}
 		const out = createAssistantMessageEventStream();
-		const queueKey = addressModel(model, queues, modelsJson).queueKey;
+		const queueKey = addressModel(model, queues, providerCatalog).queueKey;
 		// Real sessions register at session_start/agent_start so two sessions in one process keep
-		// separate leases. Unknown ephemeral options.sessionId values (such as Pi auto-compaction's
-		// completeSummarization() synthetic uuidv7(), sent before agent_settled) must reuse the
-		// active session holding queueKey instead of queueing behind it and self-deadlocking.
+		// separate leases. Unknown ephemeral options.sessionId values (e.g. Pi auto-compaction's
+		// synthetic uuidv7(), which runs before agent_settled) must reuse the active session holding
+		// queueKey instead of creating a phantom RunLifecycle that deadlocks behind its own parent.
 		const sessionKey = registry.resolveSessionKey(options?.sessionId, queueKey);
+		// Cache-release tagging: a request from a release role carries the session key as the
+		// server's parked-cache key, and the base URL it addressed is tracked for the release at
+		// session_shutdown. Parents (the default role) are untouched: their cache stays warm.
+		const cacheRelease = cacheReleasePolicy();
+		let streamOptions = options;
+		if (cacheRelease.enabled && sessionKey && cacheRelease.roles.includes(currentRole(sessionKey))) {
+			if (model.baseUrl) {
+				const tracked = taggedBaseUrls.get(sessionKey) ?? new Set<string>();
+				taggedBaseUrls.set(sessionKey, tracked);
+				tracked.add(model.baseUrl);
+			}
+			streamOptions = { ...options, headers: { ...options?.headers, [cacheRelease.headerName]: sessionKey } };
+		}
 		registry
 			.for(sessionKey)
 			.withSlot(queueKey, options?.signal, async () => {
 				const impl = model.api === "openai-completions" ? openAICompletionsApi() : getApiProvider(model.api);
 				if (!impl) throw new Error(`pi-llm-queue: no stream implementation for api "${model.api}"`);
-				for await (const event of impl.streamSimple(model, context, options)) out.push(event);
+				for await (const event of impl.streamSimple(model, context, streamOptions)) out.push(event);
 				out.end();
 			})
 			.catch((error) => {
@@ -207,6 +315,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("queue", {
 		description: "Queue status, or promote/demote this session's tier",
 		handler: async (args: string, ctx: ExtensionContext) => {
+			activeCtx = ctx;
 			const arg = args.trim().toLowerCase();
 			if (arg === "promote" || arg === "demote") {
 				const role: Role = arg === "promote" ? "parent" : "child";
@@ -232,37 +341,109 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// Registration is deferred to the first session so ctx gives us the model registry
-	// (native-provider detection) and ui.notify (unmatched keys, api mismatches).
-	const registerQueuedProviders = (ctx: ExtensionContext) => {
-		providers = queuedProviders(queues, modelsJson);
+	// Merge static models.json providers with dynamic extension-registered providers from
+	// ctx.modelRegistry (e.g. @danielmeneses/pi-llama-swap registering "llama-swap").
+	// Built-in native cloud providers are not in getRegisteredProviderIds(), and native
+	// extension providers are skipped here.
+	const buildProviderCatalog = (modelRegistry: ExtensionContext["modelRegistry"]): Record<string, any> => {
+		const catalog: Record<string, any> = { ...modelsJson };
+		const registeredIds = modelRegistry.getRegisteredProviderIds?.() ?? [];
+		const allModels = typeof modelRegistry.getAll === "function" ? modelRegistry.getAll() : [];
+		for (const id of registeredIds) {
+			if (modelRegistry.getRegisteredNativeProvider?.(id)) continue;
+			const extCfg = modelRegistry.getRegisteredProviderConfig?.(id);
+			const info = modelRegistry.getProvider?.(id);
+			const regModels = allModels.filter((m) => m.provider === id);
+			const staticEntry = modelsJson[id];
+			const baseUrl = staticEntry?.baseUrl ?? extCfg?.baseUrl ?? info?.baseUrl ?? regModels[0]?.baseUrl;
+			const api = staticEntry?.api ?? extCfg?.api ?? regModels[0]?.api;
+			const models = staticEntry?.models?.length
+				? staticEntry.models
+				: regModels.length
+					? regModels
+					: (extCfg?.models ?? []);
+			catalog[id] = {
+				...(staticEntry ?? {}),
+				...(baseUrl ? { baseUrl } : {}),
+				...(api ? { api } : {}),
+				models,
+			};
+		}
+		return catalog;
+	};
 
-		// Queue keys naming no provider in models.json (directly, or through a group's match).
-		for (const [key, entry] of Object.entries(queues)) {
-			if (entry?.enabled === false) continue;
-			if (!membersOf(key, entry).some((k) => matchingProviders(k, modelsJson).length))
-				ctx.ui.notify(`pi-llm-queue: queue key "${key}" names no provider in models.json`, "warning");
+	// Registration is deferred to the first session so ctx gives us the model registry
+	// (native-provider detection and dynamic extension providers) and ui.notify (unmatched keys).
+	const registerQueuedProviders = (ctx: ExtensionContext, options?: { notifyUnmatched?: boolean }) => {
+		const modelRegistry = safeModelRegistry(ctx);
+		if (!modelRegistry) return; // stale ctx after session replacement/reload: keep current wrap set
+		const notifyUnmatched = options?.notifyUnmatched ?? true;
+
+		providerCatalog = buildProviderCatalog(modelRegistry);
+		providers = queuedProviders(queues, providerCatalog);
+
+		// Queue keys naming no provider in models.json or active extension registry.
+		if (notifyUnmatched) {
+			for (const [key, entry] of Object.entries(queues)) {
+				if (entry?.enabled === false) continue;
+				if (!membersOf(key, entry).some((k) => matchingProviders(k, providerCatalog).length))
+					safeNotify(ctx, `pi-llm-queue: queue key "${key}" names no provider in models.json or active registry`, "warning");
+			}
 		}
 
 		const wrapped = new Set<string>();
 		for (const provider of providers) {
 			// Provider ids owned by native extensions (e.g. built-in llama) must not be wrapped.
-			if (ctx.modelRegistry.getRegisteredNativeProvider?.(provider)) {
-				ctx.ui.notify(`pi-llm-queue: "${provider}" is owned by a native extension, left unqueued`, "info");
+			if (modelRegistry.getRegisteredNativeProvider?.(provider)) {
+				safeNotify(ctx, `pi-llm-queue: "${provider}" is owned by a native extension, left unqueued`, "info");
 				continue;
 			}
+			const isDynamic = !(provider in modelsJson);
+			if (isDynamic) dynamicProviders.add(provider);
 			// Register with the api the wrapped models use; a model whose api differs streams
 			// unqueued (composer matches streamSimple on api equality).
-			const models = modelsJson[provider]?.models ?? [];
-			const api = modelsJson[provider]?.api ?? models[0]?.api ?? "openai-completions";
-			const offApi = [...new Set<string>(models.map((m: any) => m.api).filter(Boolean))].filter((a) => a !== api);
-			if (offApi.length)
-				ctx.ui.notify(`pi-llm-queue: "${provider}" models with api ${offApi.join(", ")} stream unqueued (queued for "${api}")`, "warning");
-			pi.registerProvider(provider, { api, streamSimple: queuedStream });
+			const entry = providerCatalog[provider];
+			const models = entry?.models ?? [];
+			const api = entry?.api ?? models[0]?.api ?? "openai-completions";
+			// Register provider once per unique API so all models are queued (#130), and still
+			// wrap dynamic providers whose initial model discovery returned an empty list.
+			const apis = new Set<string>();
+			for (const model of models) apis.add((model as any).api || api);
+			if (apis.size === 0) apis.add(api);
+			for (const modelApi of apis) {
+				pi.registerProvider(provider, { api: modelApi, streamSimple: queuedStream });
+			}
 			wrapped.add(provider);
 		}
-		for (const provider of registeredProviders) if (!wrapped.has(provider)) pi.unregisterProvider(provider);
-		registeredProviders = wrapped;
+		for (const provider of registeredProviders) {
+			if (!wrapped.has(provider) && !dynamicProviders.has(provider)) pi.unregisterProvider(provider);
+		}
+		// Keep dynamic providers tracked so later re-checks know they remain managed by queuedStream.
+		const nextRegistered = new Set(wrapped);
+		for (const provider of dynamicProviders) {
+			if (registeredProviders.has(provider)) nextRegistered.add(provider);
+		}
+		registeredProviders = nextRegistered;
+	};
+
+	// Re-apply wrapping if a dynamic provider extension (like pi-llama-swap on refresh) called
+	// unregisterProvider + registerProvider and cleared our streamSimple hook, or if a new dynamic
+	// provider matching an enabled queue appeared after startup.
+	const ensureQueuedProviders = (ctx: ExtensionContext) => {
+		const modelRegistry = safeModelRegistry(ctx);
+		if (!modelRegistry) return;
+		const catalog = buildProviderCatalog(modelRegistry);
+		const expected = queuedProviders(queues, catalog);
+		const needsRefresh =
+			expected.length !== providers.length ||
+			expected.some((p) => !providers.includes(p)) ||
+			(typeof modelRegistry.getRegisteredProviderConfig === "function" &&
+				expected.some(
+					(p) =>
+						!modelRegistry.getRegisteredNativeProvider?.(p) &&
+						modelRegistry.getRegisteredProviderConfig(p)?.streamSimple !== queuedStream,
+				));
+		if (needsRefresh) registerQueuedProviders(ctx, { notifyUnmatched: false });
 	};
 
 	// Hot-reload: a config edit re-resolves the wrapped provider set (pi applies provider
@@ -274,24 +455,41 @@ export default function (pi: ExtensionAPI) {
 	// The watch lives in src/config-watch.js: it watches the directory (an atomic-save editor
 	// replaces the file and a file watcher goes dead with it), and it is re-armed when it fails, so
 	// a watch that died cannot leave the session on a stale provider set for good.
-	const watchConfig = (ctx: ExtensionContext) => {
+	const watchConfig = (initialCtx: ExtensionContext) => {
+		let watchCtx: ExtensionContext | null = initialCtx;
+		const notifyWatch = (message: string, level: "info" | "warning" | "error") => {
+			if (safeNotify(watchCtx, message, level)) return;
+			if (activeCtx && activeCtx !== watchCtx) {
+				watchCtx = activeCtx;
+				safeNotify(watchCtx, message, level);
+			}
+		};
+		const liveWatchCtx = (): ExtensionContext | null => {
+			if (safeModelRegistry(watchCtx)) return watchCtx;
+			if (activeCtx && activeCtx !== watchCtx && safeModelRegistry(activeCtx)) {
+				watchCtx = activeCtx;
+				return watchCtx;
+			}
+			return null;
+		};
 		watchConfigFile(CONFIG_PATH, {
 			onChange: () => {
 				if (!existsSync(CONFIG_PATH)) return; // config deleted: keep the current wrap set
 				const next = loadValidConfig(CONFIG_PATH);
 				if (next.errors.length) {
 					// A half-written file (invalid JSON) is a silent no-op: the last good config is kept.
-					if (!next.invalidJson) ctx.ui.notify(`pi-llm-queue: config not reloaded:\n${next.errors.join("\n")}`, "error");
+					if (!next.invalidJson) notifyWatch(`pi-llm-queue: config not reloaded:\n${next.errors.join("\n")}`, "error");
 					return;
 				}
 				config = next.config;
 				queues = (config.queues ?? {}) as Record<string, QueueEntry>;
 				lease.setHeartbeatMs(smallestBeatMs());
 				registry.restartBeats(); // a live holder is never evicted by a policy edit
-				registerQueuedProviders(ctx);
-				ctx.ui.notify("pi-llm-queue: config reloaded", "info");
+				const ctxNow = liveWatchCtx();
+				if (ctxNow) registerQueuedProviders(ctxNow);
+				notifyWatch("pi-llm-queue: config reloaded", "info");
 			},
-			onError: (error) => ctx.ui.notify(`pi-llm-queue: config watch failed: ${error.message} — re-arming`, "error"),
+			onError: (error) => notifyWatch(`pi-llm-queue: config watch failed: ${error.message} — re-arming`, "error"),
 		});
 	};
 
@@ -300,7 +498,8 @@ export default function (pi: ExtensionAPI) {
 	// adopted config so this session registers the created / reconciled keys. The once-per-process
 	// guard stays here: a second session in the same pi process does not scaffold.
 	const scaffoldStarterConfig = (ctx: ExtensionContext) => {
-		const isNativeOwned = (name: string) => !!ctx.modelRegistry.getRegisteredNativeProvider?.(name);
+		const modelRegistry = safeModelRegistry(ctx);
+		const isNativeOwned = (name: string) => !!modelRegistry?.getRegisteredNativeProvider?.(name);
 		const result = ensureStarterConfig({ configPath: CONFIG_PATH, providers: modelsJson, isNativeOwned });
 		switch (result.status) {
 			case "created":
@@ -309,12 +508,14 @@ export default function (pi: ExtensionAPI) {
 				queues = (config.queues ?? {}) as Record<string, QueueEntry>;
 				if (result.status === "created") {
 					const enabled = Object.values(queues).filter((entry) => entry?.enabled !== false).length;
-					ctx.ui.notify(
+					safeNotify(
+						ctx,
 						`pi-llm-queue: created ${CONFIG_PATH} — ${enabled} self-hosted endpoint(s) queued. Tune "enabled" / "maxStreams" there, see status with /queue.`,
 						"info",
 					);
 				} else {
-					ctx.ui.notify(
+					safeNotify(
+						ctx,
 						`pi-llm-queue: added ${result.added.join(", ")} to ${CONFIG_PATH} — self-hosted endpoint(s) queued; nothing existing was changed. Tune "enabled" / "maxStreams" there, see status with /queue.`,
 						"info",
 					);
@@ -327,7 +528,7 @@ export default function (pi: ExtensionAPI) {
 					unwritable: `could not write ${CONFIG_PATH}; the wrapped provider set may be incomplete`,
 					unstable: `wrote ${CONFIG_PATH} but could not adopt it; restart pi to load it`,
 				}[result.reason];
-				ctx.ui.notify(`pi-llm-queue: ${detail}`, "warning");
+				safeNotify(ctx, `pi-llm-queue: ${detail}`, "warning");
 				return;
 			}
 			// Every untouched reason is silent: a rejected config is already reported at session start.
@@ -337,33 +538,63 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
-		registry.for(ctx.sessionManager.getSessionId()).setUi(uiPort(ctx.ui));
-		if (configErrors.length) ctx.ui.notify(`pi-llm-queue: config rejected, running with defaults:\n${configErrors.join("\n")}`, "error");
+		activeCtx = ctx;
+		registry.for(ctx.sessionManager.getSessionId()).setUi(uiPort(ctx));
+		if (configErrors.length) safeNotify(ctx, `pi-llm-queue: config rejected, running with defaults:\n${configErrors.join("\n")}`, "error");
 		if (!registered) {
 			registered = true;
 			scaffoldStarterConfig(ctx);
 			registerQueuedProviders(ctx);
 			watchConfig(ctx);
+		} else {
+			ensureQueuedProviders(ctx);
 		}
 	});
 
+	pi.on("session_tree", (_event, ctx) => {
+		activeCtx = ctx;
+	});
+
+	pi.on("model_select", (_event, ctx) => {
+		activeCtx = ctx;
+		ensureQueuedProviders(ctx);
+	});
+
 	pi.on("agent_start", async (_event, ctx) => {
+		activeCtx = ctx;
+		ensureQueuedProviders(ctx);
 		await registry.for(ctx.sessionManager.getSessionId()).startRun(queueKeyFor(ctx.model), ctx.signal);
 	});
 
 	// Blocking-tool nesting (#57): while a tool that waits on another agent or the user is in
 	// flight, the run-scoped Beat pauses, so idle-yield hands the Slot to the very agent the Run
 	// waits on. Compute tools keep beating. The set is config: defaults.blockingTools.
-	pi.on("tool_execution_start", (event, ctx) =>
-		registry.for(ctx.sessionManager.getSessionId()).parkOnTool(event.toolCallId, event.toolName),
-	);
-	pi.on("tool_execution_end", (event, ctx) => registry.for(ctx.sessionManager.getSessionId()).leaveTool(event.toolCallId));
+	pi.on("tool_execution_start", (event, ctx) => {
+		activeCtx = ctx;
+		registry.for(ctx.sessionManager.getSessionId()).parkOnTool(event.toolCallId, event.toolName);
+	});
+	pi.on("tool_execution_end", (event, ctx) => {
+		activeCtx = ctx;
+		registry.for(ctx.sessionManager.getSessionId()).leaveTool(event.toolCallId);
+	});
 
-	pi.on("agent_settled", (_event, ctx) => registry.for(ctx.sessionManager.getSessionId()).settleRun());
+	pi.on("agent_settled", (_event, ctx) => {
+		activeCtx = ctx;
+		registry.for(ctx.sessionManager.getSessionId()).settleRun();
+	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
+		if (activeCtx === ctx) activeCtx = null;
 		const sessionKey = ctx.sessionManager.getSessionId();
 		registry.for(sessionKey).shutdown();
+		// The session's whole lifecycle ended (not the per-turn lease release, which would kill
+		// multi-turn caching): drop the endpoint's parked conversation for every base URL this
+		// session's tagged requests used. Fire-and-forget — never blocks or fails the shutdown.
+		if (cacheReleasePolicy().enabled) {
+			const baseUrls = taggedBaseUrls.get(sessionKey);
+			taggedBaseUrls.delete(sessionKey);
+			if (baseUrls?.size) releaseCachedConversations(sessionKey, baseUrls);
+		}
 		// The last session of this pi process says bye: the daemon counts this connection, so the
 		// idle-exit arms at the word and a lingering process cannot keep stale daemon code alive.
 		if (registry.forget(sessionKey)) lease.bye();

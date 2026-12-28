@@ -98,6 +98,22 @@ const DESC = {
 
 const REJECT = "the whole config is rejected and defaults are used";
 
+/**
+ * Field specs for the top-level `cacheRelease` block: when a session whose role is in `roles`
+ * ends, the extension POSTs `{ key: sessionKey }` to the queue endpoint so the inference server
+ * can drop the parked conversation cache its requests created. A separate table because the
+ * block's field names are its own vocabulary — `enabled` here has nothing to do with a queue
+ * entry's `enabled`.
+ * @type {Record<string, FieldSpec>}
+ */
+const CACHE_RELEASE_FIELDS = {
+	enabled: { kind: "bool" },
+	roles: { kind: "strings" },
+	endpoint: { kind: "path" },
+	headerName: { kind: "path" },
+	timeoutMs: { kind: "posNum", min: 1 },
+};
+
 /** @param {unknown} v */
 const isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -164,12 +180,35 @@ function checkFields(path, obj, inQueue) {
 	return errors;
 }
 
+/**
+ * Check one object against a flat field table: unknown fields are named, each value checked with
+ * checkValue. The scope-free sibling of checkFields, for a block whose fields stand alone.
+ * @param {string} path
+ * @param {Record<string, any>} obj
+ * @param {Record<string, FieldSpec>} fields
+ * @returns {string[]}
+ */
+function checkBlock(path, obj, fields) {
+	const known = Object.keys(fields);
+	const errors = [];
+	for (const [field, value] of Object.entries(obj)) {
+		const spec = fields[field];
+		if (!spec) {
+			errors.push(`${path}.${field} is an unknown field (known: ${known.join(", ")})`);
+			continue;
+		}
+		const error = checkValue(`${path}.${field}`, value, spec);
+		if (error) errors.push(error);
+	}
+	return errors;
+}
+
 /** @param {unknown} raw @returns {string[]} */
 export function validateConfig(raw) {
 	if (!isObj(raw)) return ["config must be a JSON object"];
 	const errors = [];
-	const { schemaVersion, defaults, queues, ...rest } = /** @type {Record<string, any>} */ (raw);
-	for (const field of Object.keys(rest)) errors.push(`${field} is an unknown top-level field (known: schemaVersion, defaults, queues)`);
+	const { schemaVersion, defaults, queues, cacheRelease, ...rest } = /** @type {Record<string, any>} */ (raw);
+	for (const field of Object.keys(rest)) errors.push(`${field} is an unknown top-level field (known: schemaVersion, defaults, queues, cacheRelease)`);
 	if (schemaVersion !== undefined) {
 		if (!Number.isInteger(schemaVersion) || schemaVersion < 1) errors.push(`schemaVersion must be a positive integer (got ${JSON.stringify(schemaVersion)})`);
 		else if (schemaVersion > SCHEMA_VERSION)
@@ -186,6 +225,10 @@ export function validateConfig(raw) {
 				if (!isObj(entry)) errors.push(`queues.${key} must be an object`);
 				else errors.push(...checkFields(`queues.${key}`, entry, true));
 			}
+	}
+	if (cacheRelease !== undefined) {
+		if (!isObj(cacheRelease)) errors.push("cacheRelease must be an object");
+		else errors.push(...checkBlock("cacheRelease", cacheRelease, CACHE_RELEASE_FIELDS));
 	}
 	return errors;
 }

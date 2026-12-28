@@ -141,7 +141,7 @@ describe("config schema validation", () => {
 	});
 
 	it("flags an unknown top-level field", () => {
-		assert.match(validateConfig({ queue: {} })[0], /^queue is an unknown top-level field \(known: schemaVersion, defaults, queues\)$/);
+		assert.match(validateConfig({ queue: {} })[0], /^queue is an unknown top-level field \(known: schemaVersion, defaults, queues, cacheRelease\)$/);
 	});
 
 	it("flags queues-only fields set in defaults", () => {
